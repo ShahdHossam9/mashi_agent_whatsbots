@@ -1,0 +1,6 @@
+---
+deployment:
+  tasks:
+    - export DEPLOYPATH=/home2/mashimarketing/fastapi_app_real_state
+    - touch /home2/mashimarketing/fastapi_app_real_state/.restart
+    - /bin/bash /home2/mashimarketing/fastapi_app_real_state/restart_bot.sh
