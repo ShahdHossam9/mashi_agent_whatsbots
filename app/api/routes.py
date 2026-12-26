@@ -8,7 +8,6 @@ from app.api.schemas import ChatResponse, ResetSessionRequest
 from app.core.config import DB_HOST, DB_NAME, LLM_MODEL, LLM_PROVIDER, logger
 from app.db.database import engine
 from app.services.chat_service import process_message, reset_session
-from app.services.prompts import WELCOME_MESSAGE
 
 router = APIRouter()
 
@@ -53,7 +52,7 @@ async def chat(request: Request):
         status_val = "success"
     except Exception:
         logger.exception("Unhandled error while processing message from %s", phone)
-        reply, images = (WELCOME_MESSAGE, [])
+        reply, images = ("معذرة، حصل خطأ بسيط. ممكن تعيد طلبك؟", [])
         status_val = "error"
     return {"status": status_val, "reply": reply, "res": reply, "images": images}
 

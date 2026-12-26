@@ -410,6 +410,320 @@ def is_greeting(message: str) -> bool:
 
 
 def process_message(phone: str, message: str) -> tuple[str, list[str]]:
-    """Reply to every incoming message with WELCOME_MESSAGE only."""
-    log_chat_turn(phone, message, WELCOME_MESSAGE)
-    return (WELCOME_MESSAGE, [])
+    if is_greeting(message):
+        messages = get_session(phone)
+        messages.append({"role": "user", "content": message})
+        messages.append({"role": "assistant", "content": WELCOME_MESSAGE})
+        log_chat_turn(phone, message, WELCOME_MESSAGE)
+        return (WELCOME_MESSAGE, [])
+
+    criteria = _update_criteria(phone, message)
+    messages = get_session(
+        phone,
+        criteria.get("apartment_type"),
+        criteria.get("neighborhood"),
+    )
+    messages.append({"role": "system", "content": _criteria_context(criteria)})
+    messages.append({"role": "user", "content": message})
+
+    def _search(neighborhood: str, max_budget: int, min_budget: int = 0, apartment_type: str | None = None, sort_order: str = "asc") -> dict:
+        neighborhoods = _split_neighborhoods(neighborhood)
+        if not neighborhoods:
+            return {
+                "found": 0,
+                "availability": "no_neighborhood",
+                "error": "A neighborhood is required before searching.",
+            }
+
+        excluded = set(CRITERIA.get(phone, {}).get("excluded_neighborhoods", []))
+        if excluded:
+            neighborhoods = [n for n in neighborhoods if n not in excluded]
+            if not neighborhoods:
+                return {
+                    "found": 0,
+                    "availability": "excluded",
+                    "error": "All requested neighborhoods are excluded by the customer.",
+                }
+
+        sql_rooms = None
+        if apartment_type == "two_bedroom":
+            sql_rooms = 2
+        elif apartment_type in ("one_bedroom", "studio"):
+            sql_rooms = 1
+
+        room_results = search_properties(
+            neighborhoods,
+            max_budget=999999,
+            min_budget=0,
+            rooms_count=sql_rooms,
+            limit=None,
+            sort_order=sort_order,
+        )
+        available_types = list(dict.fromkeys(
+            detect_type(r.get("title"), r.get("description"), r.get("rooms_count"))
+            for r in room_results
+        ))
+        available_types_by_area: dict[str, list[str]] = {}
+        for result in room_results:
+            area = base_neighborhood_name(result.get("building_name"))
+            apartment_kind = detect_type(
+                result.get("title"),
+                result.get("description"),
+                result.get("rooms_count"),
+            )
+            if area and apartment_kind not in available_types_by_area.setdefault(area, []):
+                available_types_by_area[area].append(apartment_kind)
+        available_types_by_area_labels = {
+            area: [TYPE_LABELS.get(kind, kind) for kind in types]
+            for area, types in available_types_by_area.items()
+        }
+
+        all_stock = filter_properties(room_results, apartment_type)
+        active_results = [r for r in all_stock if min_budget <= r["monthly_price"] <= max_budget]
+
+        SEARCH_STATE[phone] = {"results": active_results, "index": 0}
+
+        if all_stock:
+            prices = [r["monthly_price"] for r in all_stock]
+            price_min = min(prices)
+            price_max = max(prices)
+        else:
+            price_min, price_max = None, None
+
+        if not active_results:
+            if all_stock:
+                return {
+                    "found": 0,
+                    "availability": "above_budget",
+                    "requested_apartment_type": TYPE_LABELS.get(apartment_type, apartment_type),
+                    "searched_neighborhoods": neighborhoods,
+                    "exact_type_count": len(all_stock),
+                    "available_types_in_searched_neighborhoods": [
+                        TYPE_LABELS.get(kind, kind) for kind in available_types
+                    ],
+                    "available_types_by_neighborhood": available_types_by_area_labels,
+                    "exists_above_budget": True,
+                    "price_min": price_min,
+                    "price_max": price_max,
+                }
+            return {
+                "found": 0,
+                "availability": "not_available_for_requested_type",
+                "requested_apartment_type": TYPE_LABELS.get(apartment_type, apartment_type),
+                "searched_neighborhoods": neighborhoods,
+                "exact_type_count": 0,
+                "available_types_in_searched_neighborhoods": [
+                    TYPE_LABELS.get(kind, kind) for kind in available_types
+                ],
+                "available_types_by_neighborhood": available_types_by_area_labels,
+                "exists_above_budget": False,
+                "price_min": None,
+                "price_max": None,
+                "other_types_in_searched_neighborhoods": [
+                    TYPE_LABELS.get(kind, kind) for kind in available_types
+                    if kind != apartment_type
+                ],
+            }
+
+        first = active_results[0]
+        return {
+            "total_found": len(active_results),
+            "current_index": 1,
+            "has_more": len(active_results) > 1,
+            "requested_apartment_type": TYPE_LABELS.get(apartment_type, apartment_type),
+            "searched_neighborhoods": neighborhoods,
+            "exact_type_count": len(all_stock),
+            "available_types_in_searched_neighborhoods": [
+                TYPE_LABELS.get(kind, kind) for kind in available_types
+            ],
+            "available_types_by_neighborhood": available_types_by_area_labels,
+            "price_min": price_min,
+            "price_max": price_max,
+            "property": first,
+        }
+
+    def _search_upcoming(
+        neighborhood: str,
+        max_budget: int,
+        min_budget: int = 0,
+        apartment_type: str | None = None,
+        days_ahead: int = 30,
+    ) -> dict:
+        neighborhoods = _split_neighborhoods(neighborhood)
+        if not neighborhoods:
+            return {"found": 0, "error": "A neighborhood is required before searching."}
+
+        excluded = set(CRITERIA.get(phone, {}).get("excluded_neighborhoods", []))
+        if excluded:
+            neighborhoods = [n for n in neighborhoods if n not in excluded]
+            if not neighborhoods:
+                return {"found": 0, "error": "All requested neighborhoods are excluded by the customer."}
+
+        sql_rooms = None
+        if apartment_type == "two_bedroom":
+            sql_rooms = 2
+        elif apartment_type in ("one_bedroom", "studio"):
+            sql_rooms = 1
+
+        results = search_upcoming_properties(
+            neighborhoods, max_budget=999999, min_budget=0, rooms_count=sql_rooms, days_ahead=days_ahead
+        )
+        results = filter_properties(results, apartment_type)
+        results = [r for r in results if min_budget <= r["monthly_price"] <= max_budget]
+
+        if not results:
+            return {"found": 0}
+
+        return {
+            "total_found": len(results),
+            "properties": results,
+        }
+
+    def _next_property() -> dict:
+        state = SEARCH_STATE.get(phone)
+        if not state or not state.get("results"):
+            return {"error": "ما في نتائج بحث سابقة. اطلب من العميل يحدد الحي والميزانية مجددًا."}
+
+        results = state["results"]
+        new_idx = state["index"] + 1
+
+        if new_idx >= len(results):
+            return {"found": 0, "message": "هذه كانت آخر شقة في نتائج البحث."}
+
+        state["index"] = new_idx
+        prop = results[new_idx]
+        return {
+            "total_found": len(results),
+            "current_index": new_idx + 1,
+            "has_more": new_idx + 1 < len(results),
+            "property": prop,
+        }
+
+    available_functions = {
+        "search_properties": _search,
+        "search_upcoming_properties": _search_upcoming,
+        "next_property": _next_property,
+    }
+
+    def _merge_search_calls(tool_calls: list) -> tuple[list, list[str]]:
+        search_calls = [tc for tc in tool_calls if tc.function.name == "search_properties"]
+        other_calls = [tc for tc in tool_calls if tc.function.name != "search_properties"]
+
+        if len(search_calls) <= 1:
+            return tool_calls, []
+
+        parsed = []
+        for tc in search_calls:
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            parsed.append(args)
+
+        all_neighborhoods = []
+        for args in parsed:
+            nb = args.get("neighborhood", "")
+            for n in str(nb).split(","):
+                n = n.strip()
+                if n and n not in all_neighborhoods:
+                    all_neighborhoods.append(n)
+
+        base_args = parsed[0].copy()
+        base_args["neighborhood"] = ",".join(all_neighborhoods)
+
+        merged_tc = copy.deepcopy(search_calls[0])
+        merged_tc.function.arguments = json.dumps(base_args, ensure_ascii=False)
+
+        logger.info(
+            "Merged %d search_properties calls into one: neighborhoods=%r",
+            len(search_calls), all_neighborhoods,
+        )
+
+        skipped_ids = [tc.id for tc in search_calls[1:]]
+        return [merged_tc] + other_calls, skipped_ids
+
+    MAX_TOOL_ROUNDS = 8
+    current_property: dict | None = None
+    for _ in range(MAX_TOOL_ROUNDS):
+        completion_kwargs = {
+            "model": LLM_MODEL,
+            "messages": messages,
+            "tools": get_tools(criteria.get("apartment_type")),
+        }
+
+        if LLM_PROVIDER == "deepseek":
+            if DEEPSEEK_THINKING:
+                completion_kwargs["extra_body"] = {
+                    "thinking": {"type": DEEPSEEK_THINKING}
+                }
+        else:
+            completion_kwargs["tool_choice"] = "auto"
+
+        response = client.chat.completions.create(**completion_kwargs)
+        assistant_msg = response.choices[0].message
+        assistant_message = assistant_msg.model_dump(exclude_none=True)
+
+        reasoning_content = getattr(assistant_msg, "reasoning_content", None)
+        if reasoning_content is not None:
+            assistant_message["reasoning_content"] = reasoning_content
+
+        if assistant_msg.tool_calls:
+            if assistant_msg.content is not None:
+                assistant_message["content"] = _strip_emojis(assistant_msg.content)
+            if "content" not in assistant_message:
+                assistant_message["content"] = ""
+        else:
+            final_reply = _prepare_customer_reply(
+                assistant_msg.content or "تحت أمرك.",
+                current_property,
+            )
+            assistant_message["content"] = final_reply
+            messages.append(assistant_message)
+            log_chat_turn(phone, message, final_reply)
+            return (final_reply, [])
+
+        messages.append(assistant_message)
+
+        tool_calls, skipped_ids = _merge_search_calls(assistant_msg.tool_calls)
+
+        for skipped_id in skipped_ids:
+            messages.append({
+                "role": "tool",
+                "tool_call_id": skipped_id,
+                "name": "search_properties",
+                "content": json.dumps({"merged": True}, ensure_ascii=False),
+            })
+
+        for tool_call in tool_calls:
+            fn_name = tool_call.function.name
+            try:
+                fn_args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                fn_args = {}
+
+            logger.info("Tool requested: %s | args: %s", fn_name, fn_args)
+
+            fn = available_functions.get(fn_name)
+            if fn is None:
+                tool_result = {"error": f"Unknown tool: {fn_name}"}
+            else:
+                try:
+                    tool_result = fn(**fn_args)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Tool %s raised", fn_name)
+                    tool_result = {"error": str(exc)}
+
+            if fn_name in {"search_properties", "search_upcoming_properties", "next_property"}:
+                current_property = _extract_property(tool_result)
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "name": fn_name,
+                "content": json.dumps(tool_result, ensure_ascii=False, default=str),
+            })
+
+    logger.warning("Exceeded tool-call rounds for %s", phone)
+    fallback_msg = "معذرة، حصل خطأ بسيط. ممكن تعيد طلبك؟"
+    log_chat_turn(phone, message, fallback_msg)
+    return (fallback_msg, [])
